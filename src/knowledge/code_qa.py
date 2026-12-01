@@ -34,6 +34,16 @@ _DEFAULT_TIMEOUT_SECONDS = 600
 # 单次 Read 最多读多少行。运行时是无状态的，每一轮都把完整历史重发给模型：
 # 一次读上千行，之后每一轮都要背着它，实测一个问题的上下文涨到 55 万字符、单轮 50 多秒。
 _DEFAULT_MAX_READ_LINES = 400
+# 上下文保护：整段对话每轮整体重发，累计输入超过模型窗口时上游直接 502
+# "input exceeds the context window"。累计超过这个字符数就不再给工具、让模型基于已读内容收尾；
+# 单个工具输出（Grep 命中很多、读大文件）也截断。默认值留足余量，可用环境变量调。
+_DEFAULT_CONTEXT_CHARS = 300_000
+_DEFAULT_TOOL_OUTPUT_CHARS = 20_000
+_CONTEXT_OVERFLOW_MARKERS = (
+    "exceeds the context window",
+    "maximum context length",
+    "context_length_exceeded",
+)
 _DEFAULT_BRANCH = "master"
 _TRUTHY = frozenset({"1", "true", "yes", "on"})
 _MAX_ANSWER_CHARS = 4000
@@ -369,6 +379,28 @@ def code_versions(repo_path: str, projects: tuple[str, ...]) -> tuple[str, ...]:
 
 # ---------- agent 调用 ----------
 
+def _env_positive_int(name: str, default: int) -> int:
+    raw = os.environ.get(name, "").strip()
+    try:
+        value = int(raw) if raw else default
+    except ValueError:
+        return default
+    return value if value > 0 else default
+
+
+def is_context_overflow(exc: BaseException) -> bool:
+    """模型报"输入超出上下文窗口"。沿 __cause__/__context__ 往里找，各家 SDK 的异常类型不统一。"""
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        text = str(current).lower()
+        if any(marker in text for marker in _CONTEXT_OVERFLOW_MARKERS):
+            return True
+        current = current.__cause__ or current.__context__
+    return False
+
+
 def _run_agent(prompt: str, *, repo_path: str, max_turns: int, timeout_seconds: int) -> str:
     """在代码库根目录跑一次只读 agent，返回最后一段助手输出。
 
@@ -384,6 +416,10 @@ def _run_agent(prompt: str, *, repo_path: str, max_turns: int, timeout_seconds: 
         cwd=repo_path,
         max_turns=max_turns,
         hooks=read_guard_hooks(repo_path),
+        max_context_chars=_env_positive_int("CODE_QA_CONTEXT_CHARS", _DEFAULT_CONTEXT_CHARS),
+        max_tool_output_chars=_env_positive_int(
+            "CODE_QA_TOOL_OUTPUT_CHARS", _DEFAULT_TOOL_OUTPUT_CHARS
+        ),
     )
     runtime = create_agent_runtime()
 

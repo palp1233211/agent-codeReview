@@ -16,7 +16,7 @@ import time
 from collections.abc import Callable
 from typing import Any
 
-from .code_qa import CodeQA, CodeQADrafter, render_reply
+from .code_qa import CodeQA, CodeQADrafter, is_context_overflow, render_reply
 
 logger = logging.getLogger(__name__)
 
@@ -26,6 +26,10 @@ _BUSY = "代码问答正在处理别的问题，请 1~2 分钟后再问一次。
 _TIMEOUT = (
     "这个问题涉及的代码比较多，限定时间内没查完。可以缩小范围再问一次，"
     "比如指定国家（泰国/菲律宾）、处罚项或具体的表。"
+)
+_TOO_BROAD = (
+    "这个问题涉及的代码太多，一次查不完。请缩小范围再问一次，"
+    "比如写明国家（泰国/菲律宾）、项目、方法名或具体的表。"
 )
 _FAILED = "代码问答这次出错了，请稍后再试；如果一直这样，请联系管理员。"
 _DRAFT_NOTE = "\n\n已整理成知识草稿 #{gap_id}，管理员确认后可用 `/kb approve {gap_id}` 入库。"
@@ -133,9 +137,13 @@ class CodeQaService:
         except TimeoutError:
             logger.warning("代码问答超时: message_id=%s question=%s", message_id, question[:80])
             text = _TIMEOUT
-        except Exception:  # noqa: BLE001 - 线程边界：agent/模型任何故障都要告知用户，不能静默
-            logger.exception("代码问答失败: message_id=%s question=%s", message_id, question[:80])
-            text = _FAILED
+        except Exception as exc:  # noqa: BLE001 - 线程边界：agent/模型任何故障都要告知用户，不能静默
+            if is_context_overflow(exc):
+                logger.warning("代码问答上下文超限: message_id=%s question=%s", message_id, question[:80])
+                text = _TOO_BROAD
+            else:
+                logger.exception("代码问答失败: message_id=%s question=%s", message_id, question[:80])
+                text = _FAILED
         finally:
             self._slots.release()
         self._finish(chat_id, text, on_done)

@@ -43,6 +43,23 @@ class RuntimeOptions:
     progress_prefix: str = "agent"
     disallowed_tools: list[str] = field(default_factory=list)
     enforce_mr_review: bool = False
+    # 上下文保护，默认关闭（None）。整段对话每轮都会整体重发，读大量代码的 agent 会撑爆模型窗口。
+    # max_tool_output_chars：单个工具输出超过就截断；
+    # max_context_chars：累计输入超过就不再提供工具，让模型基于已读内容直接收尾。
+    max_tool_output_chars: int | None = None
+    max_context_chars: int | None = None
+
+
+_WRAP_UP_NOTICE = (
+    "已读取的内容已经很多，接近上下文上限。不要再调用工具，"
+    "请只基于前面已经读到的内容直接给出最终结论；没读到的部分如实说明还没查到。"
+)
+
+
+def _truncate_tool_output(output: str, cap: int | None) -> str:
+    if cap is None or len(output) <= cap:
+        return output
+    return f"{output[:cap]}\n[输出过长，已截断，原 {len(output)} 字符；请缩小读取范围]"
 
 
 @dataclass
@@ -589,12 +606,21 @@ class OpenAIAgentRuntime:
 
         review_guard = ReviewGuard() if options.enforce_mr_review else None
 
+        wrapping_up = False
         for _ in range(options.max_turns):
+            if (
+                not wrapping_up
+                and options.max_context_chars is not None
+                and _serialized_chars(input_items) > options.max_context_chars
+            ):
+                wrapping_up = True
+                _progress(options, "上下文接近上限，不再提供工具，要求模型直接收尾")
+                input_items = [*input_items, {"role": "user", "content": _WRAP_UP_NOTICE}]
             response = await asyncio.to_thread(
                 self.client.responses.create,
                 model=self.model,
                 input=input_items,
-                tools=tools or None,
+                tools=None if wrapping_up else (tools or None),
             )
             output = list(getattr(response, "output", []) or [])
 
@@ -681,7 +707,10 @@ class OpenAIAgentRuntime:
                         {
                             "type": "function_call_output",
                             "call_id": getattr(item, "call_id"),
-                            "output": json.dumps(result, ensure_ascii=False),
+                            "output": _truncate_tool_output(
+                                json.dumps(result, ensure_ascii=False),
+                                options.max_tool_output_chars,
+                            ),
                         }
                     )
                 elif item_type in {"mcp_call", "mcp_approval_request"}:
