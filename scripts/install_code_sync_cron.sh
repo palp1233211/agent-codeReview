@@ -5,6 +5,8 @@
 #   scripts/install_code_sync_cron.sh                  # 每 10 分钟更新一次
 #   scripts/install_code_sync_cron.sh -s '*/5 * * * *' # 自定义 cron 表达式
 #   scripts/install_code_sync_cron.sh -r /data/code    # 指定代码根目录（宿主机路径），写进任务里
+#   scripts/install_code_sync_cron.sh -m 'fbi=/mnt/www/bi,bi-common=/mnt/www/fbi-common,...'
+#                                                      # 项目目录和项目名不同名时逐个指定
 #   scripts/install_code_sync_cron.sh -p               # 只打印将写入的任务，不修改 crontab
 #   scripts/install_code_sync_cron.sh -u               # 卸载
 #
@@ -19,15 +21,17 @@ MARKER="# my-agent:code-sync"
 
 SCHEDULE="*/10 * * * *"
 ROOT=""
+MAP=""
 PRINT_ONLY=0
 UNINSTALL=0
-while getopts "s:r:pu" opt; do
+while getopts "s:r:m:pu" opt; do
   case "$opt" in
     s) SCHEDULE="$OPTARG" ;;
     r) ROOT="$OPTARG" ;;
+    m) MAP="$OPTARG" ;;
     p) PRINT_ONLY=1 ;;
     u) UNINSTALL=1 ;;
-    *) sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2 ;;
+    *) sed -n '2,14p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2 ;;
   esac
 done
 
@@ -46,6 +50,7 @@ fi
 
 root_arg=""
 [ -n "$ROOT" ] && root_arg=" -r '$ROOT'"
+[ -n "$MAP" ] && root_arg="$root_arg -m '$MAP'"
 
 # 日志太大时先轮转，再追加本轮输出；cron 的环境很干净，PATH 要显式给
 ENTRY="$SCHEDULE PATH=/usr/local/bin:/usr/bin:/bin:/opt/homebrew/bin; mkdir -p '$(dirname "$LOG_FILE")'; [ \"\$(wc -c < '$LOG_FILE' 2>/dev/null || echo 0)\" -gt 1048576 ] && mv '$LOG_FILE' '$LOG_FILE.1'; '$SYNC_SCRIPT'$root_arg >> '$LOG_FILE' 2>&1 $MARKER"
