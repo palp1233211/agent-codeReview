@@ -17,7 +17,8 @@
 # 配置（环境变量优先，其次项目 .env；.env 只按 KEY=VALUE 解析，不会被当 shell 执行）：
 #   CODE_SYNC_MAP       逐项目指定宿主机路径：项目名=路径，逗号分隔。优先于根目录；
 #                       项目名是代码问答里用的名字（容器内 /repos/ 下的子目录名），
-#                       路径是它在宿主机上的实际目录（两者可以不同名）
+#                       路径是它在宿主机上的实际目录（两者可以不同名）。
+#                       不配也行：脚本会从运行中的机器人容器的挂载里自动得到（需要 docker 权限）
 #   CODE_SYNC_ROOT      代码根目录（宿主机路径）。映射里没有的项目到这里找同名子目录；
 #                       未设置时用 FBI_REPO_PATH
 #   CODE_QA_PROJECTS    要更新的项目，逗号分隔，默认 fbi,bi-common,ard-api,ard-etl
@@ -60,6 +61,7 @@ setting() {
 usage() { sed -n '2,30p' "$0" | sed 's/^# \{0,1\}//'; }
 
 ROOT_OVERRIDE=""
+MAP_SOURCE=""
 DRY_RUN=0
 MAP_OVERRIDE=""
 while getopts "r:m:nh" opt; do
@@ -75,6 +77,7 @@ done
 ROOT="${ROOT_OVERRIDE:-$(setting CODE_SYNC_ROOT "")}"
 [ -n "$ROOT" ] || ROOT="$(setting FBI_REPO_PATH "")"
 PATH_MAP="${MAP_OVERRIDE:-$(setting CODE_SYNC_MAP "")}"
+CONTAINER_ROOT="$(setting FBI_REPO_PATH "/repos")"   # 容器内的代码根目录（.env 里给机器人用的那个值）
 PROJECTS="$(setting CODE_QA_PROJECTS "$DEFAULT_PROJECTS")"
 BRANCH="$(setting CODE_QA_BRANCH "$DEFAULT_BRANCH")"
 REMOTE="$(setting CODE_SYNC_REMOTE "origin")"
@@ -113,6 +116,23 @@ run_git() {  # run_git <dir> <args...>；有 timeout 命令就给 fetch 加超�
   fi
 }
 
+# 没有手动配置时，从运行着的机器人容器的挂载信息里自动得到「项目名=宿主机路径」：
+# 找到把本项目目录挂进去的容器，再取它挂在 <容器内代码根目录>/<项目名> 的那些挂载。
+# 这样新增项目只要给容器多挂一个目录，不用再改这里的任何配置。docker 不可用时输出空。
+detect_map_from_docker() {
+  command -v docker >/dev/null 2>&1 || return 0
+  local self ids id mounts root="${CONTAINER_ROOT%/}"
+  self="$(cd "$PROJECT_DIR" && pwd -P)"
+  ids="$(docker ps -q 2>/dev/null)" || return 0
+  for id in $ids; do
+    mounts="$(docker inspect --format '{{range .Mounts}}{{.Source}}|{{.Destination}}{{"\n"}}{{end}}' "$id" 2>/dev/null)" || continue
+    printf '%s\n' "$mounts" | grep -qE "^($PROJECT_DIR|$self)\|" || continue
+    printf '%s\n' "$mounts" | awk -F'|' -v root="$root/" '
+      index($2, root) == 1 { name = substr($2, length(root) + 1); if (name != "" && name !~ /\//) printf "%s%s=%s", sep, name, $1; sep = "," }'
+    return 0
+  done
+}
+
 # 项目的宿主机目录：先看 CODE_SYNC_MAP 里有没有，没有就是 <根目录>/<项目名>；都没有时输出空
 project_dir() {
   local project="$1" pair key
@@ -128,6 +148,11 @@ project_dir() {
   [ -n "$ROOT" ] && printf '%s' "$ROOT/$project"
   return 0
 }
+
+if [ -z "$PATH_MAP" ]; then
+  PATH_MAP="$(detect_map_from_docker)"
+  [ -n "$PATH_MAP" ] && MAP_SOURCE="（从容器挂载自动得到）"
+fi
 
 FAILED=0
 UPDATED=0
@@ -177,7 +202,7 @@ sync_one() {
   UPDATED=$((UPDATED + 1))
 }
 
-log INFO "开始更新代码库：root=${ROOT:-（未设置）} map=${PATH_MAP:-（无）} branch=$BRANCH remote=$REMOTE projects=$PROJECTS$([ "$DRY_RUN" -eq 1 ] && echo ' (dry-run)')"
+log INFO "开始更新代码库：root=${ROOT:-（未设置）} map=${PATH_MAP:-（无）}${MAP_SOURCE:-} branch=$BRANCH remote=$REMOTE projects=$PROJECTS$([ "$DRY_RUN" -eq 1 ] && echo ' (dry-run)')"
 IFS=',' read -r -a PROJECT_LIST <<< "$PROJECTS"
 for raw in "${PROJECT_LIST[@]}"; do
   project="$(printf '%s' "$raw" | tr -d '[:space:]')"
