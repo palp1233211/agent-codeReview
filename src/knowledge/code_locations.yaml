@@ -19,6 +19,9 @@ entries:
       - path: fbi/app/controllers/API/StoreabnormalapiController.php
         symbol: qaqc_listAction
         why: 页面控制器 QaqcabnormalController 只是页面壳，列表数据和按角色限制数据范围的分支在这个 API 控制器里
+      - path: fbi/app/controllers/API/StoreabnormalapiController.php
+        symbol: screeningAction
+        why: 页面初始化接口，返回 authority（能否看到数据）；按岗位和所属网点类型判断，问「进入菜单后看不到数据」必须先看这里
       - path: fbi/app/BLL/StoreAbnormalBLL.php
         symbol: QaqcCondition
         why: 列表的 WHERE 条件拼装；配套看 QaqcOwnGroupList / getQaqcOwnGroupCount
@@ -31,6 +34,7 @@ entries:
         symbol: fh_read_position_category
         why: 加盟商只读角色的范围
     check:
+      - authority 的判定：岗位（含 MS 来源差异）与所属网点类型，网点查不到时是否置 0
       - 角色分支：不同角色能看到的数据范围，以及哪些角色不能编辑（can_edit）
       - 按钮显示开关（show_button）与加盟商读写（fh）的判断
       - 查询条件里的状态、删除标记、申诉状态过滤

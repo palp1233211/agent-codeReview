@@ -15,7 +15,7 @@ from lark_oapi.event.context import EventContext
 from ..dify.client import DifyClient
 from ..dify.intent import parse_code_question
 from ..knowledge.code_qa import CodeQADrafter
-from ..knowledge.code_qa_service import CodeQaService
+from ..knowledge.code_qa_service import CodeQaService, combine_clarified_question
 from ..knowledge.commands import KbCommands
 from ..knowledge.docs_repo import DocsRepo
 from ..knowledge.factory import build_kb_commands
@@ -150,6 +150,8 @@ def _send_answer(lark_client: LarkClient, chat_id: str, answer: str) -> None:
 
 _CODE_QA_DISABLED = "代码问答暂未开通，这个问题我先回答不了。"
 _CODE_USAGE = "用法：`/code <问题>`，例如 `/code 包裹丢失处罚的查询 SQL 是什么`。"
+# 追问后的补充通常很短（「泰国，集体处罚」）；超过这个长度更像是换了新问题，仍走 Dify
+_CLARIFY_REPLY_MAX_CHARS = 100
 _CODE_COMMAND_RE = re.compile(r"^/code(?:\s+(.*))?$", re.IGNORECASE | re.DOTALL)
 
 
@@ -303,6 +305,12 @@ def _process_message(
         )
         return
 
+    if _continue_clarified_question(
+        code_qa, lark_client, conversation_store,
+        text=text, user_id=user_id, user_name=user_name, chat_id=chat_id, message_id=message_id,
+    ):
+        return
+
     _reply_via_dify(
         lark_client,
         dify_client,
@@ -315,6 +323,36 @@ def _process_message(
         user_name,
         code_qa,
     )
+
+
+def _continue_clarified_question(
+    code_qa: CodeQaService | None,
+    lark_client: LarkClient,
+    conversation_store: ConversationStore,
+    *,
+    text: str,
+    user_id: str,
+    user_name: str,
+    chat_id: str,
+    message_id: str,
+) -> bool:
+    """代码问答刚追问过这个用户时，把他的补充直接接回去重新回答；处理了返回 True。
+
+    不走 Dify：「泰国。集体处罚」这种补充单独送进分类器会被当成别的话题（实测被答成了暴力分拣处罚规则）。
+    """
+    if code_qa is None:
+        return False
+    original = code_qa.pending_clarification(user_id)
+    reply = text.strip()
+    if not original or not reply or len(reply) > _CLARIFY_REPLY_MAX_CHARS:
+        return False
+    _hand_to_code_qa(
+        code_qa, lark_client, conversation_store,
+        question=combine_clarified_question(original, reply), original_text=text,
+        conversation_id="", user_id=user_id, user_name=user_name,
+        chat_id=chat_id, message_id=message_id,
+    )
+    return True
 
 
 def _handle_code_command(

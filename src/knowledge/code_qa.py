@@ -313,7 +313,7 @@ _NOT_EXECUTED_NOTICE = "以上结论来自代码分析，没有实际执行 SQL�
 
 def render_reply(answer: CodeAnswer, *, versions: tuple[str, ...], warning: str = "") -> str:
     if not answer.found and answer.clarify:
-        asked = [f"{i}. {q}" for i, q in enumerate(answer.clarify, 1)]
+        asked = [f"（{i}）{q}" for i, q in enumerate(answer.clarify, 1)]
         return "\n".join(
             ["这个问题还缺几个条件，补充后我才能查准：", *asked, "", "直接回复补充的内容就行，我会接着上面的问题继续查。"]
         )

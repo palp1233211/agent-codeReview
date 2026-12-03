@@ -37,6 +37,13 @@ _DRAFT_NOTE = "\n\n已整理成知识草稿 #{gap_id}，管理员确认后可用
 _DEFAULT_MAX_CONCURRENT = 2
 _DEFAULT_CONTEXT_TURNS = 3
 _DEFAULT_CONTEXT_MINUTES = 30
+# 追问发出后，用户的下一条回复在这段时间内算「补充」，直接接回代码问答（不再走 Dify 分类）
+_DEFAULT_CLARIFY_MINUTES = 10
+
+
+def combine_clarified_question(original: str, reply: str) -> str:
+    """把追问前的原问题和用户的补充合成一个完整问题，交给 agent 重新回答。"""
+    return f"{original}\n（用户补充：{reply.strip()}）"
 
 
 def _thread_executor(job: Callable[[], None]) -> None:
@@ -55,6 +62,7 @@ class CodeQaService:
         executor: Callable[[Callable[[], None]], None] = _thread_executor,
         context_turns: int = _DEFAULT_CONTEXT_TURNS,
         context_minutes: int = _DEFAULT_CONTEXT_MINUTES,
+        clarify_minutes: int = _DEFAULT_CLARIFY_MINUTES,
         clock: Callable[[], float] = time.monotonic,
     ):
         self._qa = qa
@@ -70,6 +78,9 @@ class CodeQaService:
         # user_id -> (最后更新时间, ((问题, 答案), ...))；值整体替换，不原地修改
         self._history: dict[str, tuple[float, tuple[tuple[str, str], ...]]] = {}
         self._history_lock = threading.Lock()
+        self._clarify_seconds = clarify_minutes * 60
+        # user_id -> (追问时间, 追问时的完整问题)；值整体替换，不原地修改
+        self._pending: dict[str, tuple[float, str]] = {}
 
     @property
     def qa(self) -> CodeQA:
@@ -87,7 +98,20 @@ class CodeQaService:
             allowed_chats=frozenset(c.strip() for c in raw.split(",") if c.strip()),
             max_concurrent=int(os.environ.get("CODE_QA_MAX_CONCURRENT", _DEFAULT_MAX_CONCURRENT)),
             context_minutes=int(os.environ.get("CODE_QA_CONTEXT_MINUTES", _DEFAULT_CONTEXT_MINUTES)),
+            clarify_minutes=int(os.environ.get("CODE_QA_CLARIFY_MINUTES", _DEFAULT_CLARIFY_MINUTES)),
         )
+
+    def pending_clarification(self, user_id: str) -> str | None:
+        """该用户有一个等着补充的追问时，返回追问时的完整问题；没有或已过期返回 None。
+
+        机器人据此把用户的下一条消息直接接回代码问答：补充的话（「泰国。集体处罚」）
+        单独拿去问 Dify 分类器会被当成别的话题，答偏。
+        """
+        with self._history_lock:
+            entry = self._pending.get(user_id)
+        if entry is None or self._clock() - entry[0] > self._clarify_seconds:
+            return None
+        return entry[1]
 
     def submit(
         self,
@@ -149,8 +173,11 @@ class CodeQaService:
         self._finish(chat_id, text, on_done)
 
     def _answer(self, question: str, user_id: str, chat_id: str, message_id: str) -> str:
+        self._set_pending(user_id, None)  # 这个追问正在被回答；再追问会重新记
         answer = self._qa.ask(question, history=self._history_of(user_id))
         self._remember(user_id, question, answer)
+        if not answer.found and answer.clarify:
+            self._set_pending(user_id, question)
         off = self._qa.off_branch_projects()
         warning = (
             f"以下项目当前不在 {self._qa.required_branch} 分支，答案可能和线上不一致：{'、'.join(off)}"
@@ -166,6 +193,15 @@ class CodeQaService:
             if gap_id is not None:
                 text += _DRAFT_NOTE.format(gap_id=gap_id)
         return text
+
+    def _set_pending(self, user_id: str, question: str | None) -> None:
+        now = self._clock()
+        with self._history_lock:
+            fresh = {
+                u: e for u, e in self._pending.items()
+                if u != user_id and now - e[0] <= self._clarify_seconds
+            }
+            self._pending = {**fresh, user_id: (now, question)} if question else fresh
 
     def _history_of(self, user_id: str) -> tuple[tuple[str, str], ...]:
         with self._history_lock:
