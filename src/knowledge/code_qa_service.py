@@ -176,7 +176,12 @@ class CodeQaService:
 
     def _remember(self, user_id: str, question: str, answer: Any) -> None:
         """只在 agent 正常返回后记；崩溃的那轮没有可靠答案，不进上下文。"""
-        summary = answer.answer if answer.found else f"代码里没有找到依据：{answer.reason}"
+        if answer.found:
+            summary = answer.answer
+        elif answer.clarify:
+            summary = f"我向用户追问了：{'；'.join(answer.clarify)}"
+        else:
+            summary = f"代码里没有找到依据：{answer.reason}"
         turns = (*self._history_of(user_id), (question, summary))[-self._context_turns:]
         now = self._clock()
         with self._history_lock:

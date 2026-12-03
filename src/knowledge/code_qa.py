@@ -23,8 +23,10 @@ from typing import Any
 import pymysql
 
 from ..dify.intent import DifyEnvelope
+from .code_locations import LocationIndex, location_index_from_env
 from .docs_repo import DocsRepo
 from .gap_agent import AgentOutputError, _extract_json, _validate_blocks, resolve_doc_path
+from .path_safety import is_sensitive_path
 
 logger = logging.getLogger(__name__)
 
@@ -48,13 +50,11 @@ _DEFAULT_BRANCH = "master"
 _TRUTHY = frozenset({"1", "true", "yes", "on"})
 _MAX_ANSWER_CHARS = 4000
 _MAX_HISTORY_CHARS = 1500
+_MAX_CLARIFY_QUESTIONS = 3
+_MAX_CLARIFY_CHARS = 120
+_MAX_LOG_CHARS = 200
 
 _SOURCE_RE = re.compile(r"^[A-Za-z0-9._-]+(?:/[\w.\-]+)+(?::\d+(?:-\d+)?)?$")
-
-_SENSITIVE_DIRS = frozenset({".git", ".ssh", "config", "configs"})
-_SENSITIVE_SUFFIXES = (".pem", ".key", ".p12", ".pfx", ".jks")
-_SENSITIVE_PREFIXES = (".env", "id_rsa", "id_ed25519")
-_SENSITIVE_WORDS = ("secret", "credential", "password")
 
 _SECRET_PATTERNS = tuple(
     re.compile(p, re.IGNORECASE)
@@ -78,6 +78,8 @@ class CodeAnswer:
     answer: str = ""
     sources: tuple[str, ...] = ()
     reason: str = ""
+    # 缺关键条件（国家、页面、角色……）时 agent 不猜，改为向提问的人追问；found=False 且非空时才有意义
+    clarify: tuple[str, ...] = ()
     # 以下是可沉淀成知识草稿的部分，整体可选
     topic: str = ""
     title: str = ""
@@ -88,22 +90,6 @@ class CodeAnswer:
 
 
 # ---------- 敏感路径与读文件守卫 ----------
-
-def is_sensitive_path(path: str) -> bool:
-    """路径是否指向密钥/配置/版本库内部等不该让 agent 读的东西。"""
-    segments = [s for s in path.replace("\\", "/").split("/") if s]
-    if not segments:
-        return False
-    if any(s.lower() in _SENSITIVE_DIRS for s in segments[:-1]):
-        return True
-    name = segments[-1].lower()
-    return (
-        name in _SENSITIVE_DIRS
-        or name.startswith(_SENSITIVE_PREFIXES)
-        or name.endswith(_SENSITIVE_SUFFIXES)
-        or any(word in name for word in _SENSITIVE_WORDS)
-    )
-
 
 def _deny(reason: str) -> dict[str, Any]:
     return {
@@ -168,30 +154,54 @@ def make_read_guard(
         keys = {"Read": ("file_path",), "Grep": ("path", "glob"), "Glob": ("pattern", "path")}
         return [str(tool_input[k]) for k in keys.get(tool, ()) if tool_input.get(k)]
 
-    async def guard(input_data: dict[str, Any], tool_use_id: Any, context: Any) -> dict[str, Any]:
-        tool = str(input_data.get("tool_name", ""))
-        for raw in _path_fields(tool, input_data.get("tool_input") or {}):
+    def _deny_reason(tool: str, tool_input: dict[str, Any]) -> str | None:
+        for raw in _path_fields(tool, tool_input):
             if is_sensitive_path(raw):
-                return _deny(f"禁止访问敏感路径: {raw}")
+                return f"禁止访问敏感路径: {raw}"
             if ".." in raw.replace("\\", "/").split("/"):
-                return _deny(f"禁止访问仓库外路径: {raw}")
+                return f"禁止访问仓库外路径: {raw}"
             if os.path.isabs(raw):
                 resolved = os.path.realpath(raw)
                 if not _inside(root, resolved):
-                    return _deny(f"禁止访问仓库外路径: {raw}")
+                    return f"禁止访问仓库外路径: {raw}"
             elif "*" not in raw and "?" not in raw:
                 resolved = os.path.realpath(os.path.join(root, raw))
                 if not _inside(root, resolved):
-                    return _deny(f"禁止访问仓库外路径: {raw}")
+                    return f"禁止访问仓库外路径: {raw}"
         if tool == "Read":
-            tool_input = input_data.get("tool_input") or {}
             raw = str(tool_input.get("file_path") or "")
-            reason = _read_cap_reason(root, raw, tool_input, max_read_lines) if raw else None
-            if reason:
-                return _deny(reason)
-        return {}
+            return _read_cap_reason(root, raw, tool_input, max_read_lines) if raw else None
+        return None
+
+    async def guard(input_data: dict[str, Any], tool_use_id: Any, context: Any) -> dict[str, Any]:
+        tool = str(input_data.get("tool_name", ""))
+        tool_input = input_data.get("tool_input") or {}
+        reason = _deny_reason(tool, tool_input)
+        _log_tool_call(tool, tool_input, denied=reason is not None)
+        return _deny(reason) if reason else {}
 
     return guard
+
+
+def describe_tool_call(tool: str, tool_input: dict[str, Any]) -> str:
+    """工具调用的一行摘要：只含路径、行号区间、搜索词，不含文件内容。"""
+    if tool == "Read":
+        start, end = tool_input.get("start_line"), tool_input.get("end_line")
+        span = f" {start or 1}-{end}" if (start or end) else ""
+        text = f"{tool_input.get('file_path', '')}{span}"
+    elif tool == "Grep":
+        scope = tool_input.get("path") or tool_input.get("glob") or ""
+        text = f"{tool_input.get('pattern', '')} @ {scope}" if scope else str(tool_input.get("pattern", ""))
+    elif tool == "Glob":
+        text = f"{tool_input.get('pattern', '')} @ {tool_input.get('path', '')}".rstrip(" @")
+    else:
+        text = ""
+    return text[:_MAX_LOG_CHARS]
+
+
+def _log_tool_call(tool: str, tool_input: dict[str, Any], *, denied: bool) -> None:
+    """记下 agent 每一步读了什么，事后才能看出答案为什么浅、为什么没找到该看的文件。"""
+    logger.info("代码问答工具调用%s: %s %s", "（拒绝）" if denied else "", tool, describe_tool_call(tool, tool_input))
 
 
 def read_guard_hooks(repo_path: str) -> dict[str, list[Any]]:
@@ -235,6 +245,18 @@ def _validate_sources(sources: Any, allowed_projects: tuple[str, ...]) -> tuple[
     return tuple(checked)
 
 
+def _clean_clarify(raw: Any) -> tuple[str, ...]:
+    """追问要发给用户：只留合格的几条（非空、不过长、不含凭据特征），最多 3 条；整体格式不对就当没有。"""
+    if not isinstance(raw, (list, tuple)):
+        return ()
+    kept = [
+        text
+        for text in (str(item).strip() for item in raw if isinstance(item, str))
+        if text and len(text) <= _MAX_CLARIFY_CHARS and not _looks_like_secret(text)
+    ]
+    return tuple(kept[:_MAX_CLARIFY_QUESTIONS])
+
+
 def parse_code_answer(
     text: str, *, allowed_projects: tuple[str, ...] = DEFAULT_PROJECTS
 ) -> CodeAnswer:
@@ -246,7 +268,11 @@ def parse_code_answer(
 
     if not payload.get("found"):
         reason = str(payload.get("reason") or "").strip()
-        return CodeAnswer(found=False, reason=reason or "agent 未说明原因")
+        return CodeAnswer(
+            found=False,
+            reason=reason or "agent 未说明原因",
+            clarify=_clean_clarify(payload.get("clarify")),
+        )
 
     answer = str(payload.get("answer") or "").strip()
     if not answer:
@@ -286,6 +312,11 @@ _NOT_EXECUTED_NOTICE = "以上结论来自代码分析，没有实际执行 SQL�
 
 
 def render_reply(answer: CodeAnswer, *, versions: tuple[str, ...], warning: str = "") -> str:
+    if not answer.found and answer.clarify:
+        asked = [f"{i}. {q}" for i, q in enumerate(answer.clarify, 1)]
+        return "\n".join(
+            ["这个问题还缺几个条件，补充后我才能查准：", *asked, "", "直接回复补充的内容就行，我会接着上面的问题继续查。"]
+        )
     if not answer.found:
         return f"我没能从代码里确定这个问题的答案。\n原因：{answer.reason}"
 
@@ -451,8 +482,10 @@ class CodeQA:
         required_branch: str = _DEFAULT_BRANCH,
         branch_of: Callable[[str], str] = git_branch,
         allow_any_branch: bool = False,
+        locations: LocationIndex | None = None,
     ):
         self._repo_path = repo_path
+        self._locations = locations if locations is not None else LocationIndex()
         self._allow_any_branch = allow_any_branch
         self._allowed_projects = allowed_projects
         self._required_branch = required_branch
@@ -475,6 +508,7 @@ class CodeQA:
             required_branch=os.environ.get("CODE_QA_BRANCH", "").strip() or _DEFAULT_BRANCH,
             allow_any_branch=os.environ.get("CODE_QA_ALLOW_ANY_BRANCH", "").strip().lower()
             in _TRUTHY,
+            locations=location_index_from_env(),
         )
 
     def _present_projects(self) -> tuple[str, ...]:
@@ -617,7 +651,19 @@ class CodeQA:
         lines += [self._project_line(p) for p in self.available_projects] or [
             "- （本机没有可查阅的项目）"
         ]
+        hints = self._location_hints(question, hint, history)
+        if hints:
+            lines += ["", hints]
         return "\n".join(lines)
+
+    def _location_hints(
+        self, question: str, hint: str, history: tuple[tuple[str, str], ...]
+    ) -> str:
+        """按本次问题、人工线索和上一轮的问题匹配位置索引（追问常常不再重复主题词）。"""
+        text = "\n".join([question, hint, *(old_question for old_question, _ in history[-1:])])
+        return self._locations.render(
+            self._locations.match(text), available_projects=self.available_projects
+        )
 
 
 # ---------- 沉淀成知识草稿 ----------

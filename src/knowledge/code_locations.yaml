@@ -1,0 +1,38 @@
+# 代码问答的「位置索引」：某类问题该从哪里开始读。
+#
+# 只记起点，不记结论——业务会变，agent 每次仍要读代码求证。
+# 关键词命中问题（或上一轮问题）时，对应条目会被放进提示词；没命中不占提示词。
+# 改动走 git 评审；机器人不会自己往这里写（避免把答错的位置固化下来）。
+#
+# 字段：
+#   id        唯一标识
+#   title     给 agent 看的主题名
+#   keywords  问题里出现任意一个就命中（不分大小写）；命中越多越靠前，一次最多放 3 条
+#   starts    起点列表：path 必须带项目前缀（fbi/...）；symbol 可选；why 写明为什么从这里开始
+#   check     读的时候要核对的点（可选）
+#   verified  最后核实日期（可选）
+entries:
+  - id: qaqc-appeal
+    title: 网点申诉处理菜单（QAQC 异常，集体处罚 / 罚款员工明细）
+    keywords: [网点申诉处理, 申诉处理, qaqc]
+    starts:
+      - path: fbi/app/controllers/API/StoreabnormalapiController.php
+        symbol: qaqc_listAction
+        why: 页面控制器 QaqcabnormalController 只是页面壳，列表数据和按角色限制数据范围的分支在这个 API 控制器里
+      - path: fbi/app/BLL/StoreAbnormalBLL.php
+        symbol: QaqcCondition
+        why: 列表的 WHERE 条件拼装；配套看 QaqcOwnGroupList / getQaqcOwnGroupCount
+      - path: fbi/app/controllers/API/StoreabnormalapiController.php
+        symbol: abnormal_staffAction
+        why: 点开「处罚人数」弹窗的员工明细（对应 StoreAbnormalBLL::getAbnormalStaff）
+      - path: fbi/app/library/WebEnums.php
+        why: 角色 id 与名称的对应
+      - path: fbi/app/library/enums.php
+        symbol: fh_read_position_category
+        why: 加盟商只读角色的范围
+    check:
+      - 角色分支：不同角色能看到的数据范围，以及哪些角色不能编辑（can_edit）
+      - 按钮显示开关（show_button）与加盟商读写（fh）的判断
+      - 查询条件里的状态、删除标记、申诉状态过滤
+      - 不同国家的差异（泰国 / 菲律宾 / 马来等）
+    verified: "2026-12-03"
