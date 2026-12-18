@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from .mcp_client import HttpMcpClient, McpTool, SseMcpClient, create_http_mcp_clients
+from .py_grep import python_grep
 from .review_guard import ReviewGuard
 
 ToolCallable = Callable[..., Any | Awaitable[Any]]
@@ -487,28 +488,21 @@ async def glob_tool(pattern: str, cwd: str | None = None) -> dict[str, Any]:
 
 @agent_tool(
     name="Grep",
-    description="Search text in repository files using ripgrep.",
+    description="Search text (regex) in repository files; returns path:line:text.",
     input_schema={
         "pattern": {"type": "string", "description": "Text or regex to search"},
         "path": {"type": "string", "description": "Optional path to search under"},
     },
 )
 async def grep_tool(pattern: str, path: str = ".", cwd: str | None = None) -> dict[str, Any]:
-    import subprocess
-
     root = Path(cwd or os.getcwd()).resolve()
     try:
         target = _safe_path(path, root)
     except ValueError as exc:
         return {"error": str(exc)}
-    result = subprocess.run(
-        ["rg", "--line-number", "--color", "never", pattern, str(target)],
-        cwd=root,
-        capture_output=True,
-        text=True,
-    )
-    output = result.stdout[:20000] if result.stdout else "未找到匹配。"
-    return {"content": [{"type": "text", "text": output}], "returncode": result.returncode}
+    # 不依赖 ripgrep（运行镜像里没有）；阻塞的文件遍历放到线程里，不卡住事件循环
+    output = await asyncio.to_thread(python_grep, pattern, target, root)
+    return {"content": [{"type": "text", "text": output}], "returncode": 1 if output == "未找到匹配。" else 0}
 
 
 class OpenAIAgentRuntime:

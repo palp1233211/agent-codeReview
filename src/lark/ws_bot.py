@@ -148,6 +148,7 @@ def _send_answer(lark_client: LarkClient, chat_id: str, answer: str) -> None:
     lark_client.send_text_message(chat_id, answer)
 
 
+_DIFY_FAILED = "问答服务这次出错了，请稍后再试；如果一直这样，请联系管理员。"
 _CODE_QA_DISABLED = "代码问答暂未开通，这个问题我先回答不了。"
 _CODE_USAGE = "用法：`/code <问题>`，例如 `/code 包裹丢失处罚的查询 SQL 是什么`。"
 # 追问后的补充通常很短（「泰国，集体处罚」）；超过这个长度更像是换了新问题，仍走 Dify
@@ -240,6 +241,12 @@ def _reply_via_dify(
         reply = dify_client.chat(user_id, text)
     except (requests.RequestException, RuntimeError):
         logger.exception("调用 Dify 失败: user_id=%s", user_id)
+        # 不能静默：用户发完消息没有任何回音，只会反复重发、以为机器人挂了
+        _send_answer_safely(lark_client, chat_id, _DIFY_FAILED)
+        _log_conversation(
+            conversation_store, user_id=user_id, user_name=user_name, chat_id=chat_id,
+            message_id=message_id, conversation_id="", question=text, answer=_DIFY_FAILED,
+        )
         return
 
     # Chatflow 判定「得读代码才能答」时返回 code_question 信封：转给代码问答，不走知识盲区

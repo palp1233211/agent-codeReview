@@ -18,7 +18,7 @@ from typing import Any
 
 import yaml
 
-from .path_safety import is_sensitive_path
+from ..path_safety import is_sensitive_path
 
 logger = logging.getLogger(__name__)
 

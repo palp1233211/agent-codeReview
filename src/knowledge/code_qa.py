@@ -26,7 +26,7 @@ from ..dify.intent import DifyEnvelope
 from .code_locations import LocationIndex, location_index_from_env
 from .docs_repo import DocsRepo
 from .gap_agent import AgentOutputError, _extract_json, _validate_blocks, resolve_doc_path
-from .path_safety import is_sensitive_path
+from ..path_safety import is_sensitive_path, looks_like_secret
 
 logger = logging.getLogger(__name__)
 
@@ -55,17 +55,6 @@ _MAX_CLARIFY_CHARS = 120
 _MAX_LOG_CHARS = 200
 
 _SOURCE_RE = re.compile(r"^[A-Za-z0-9._-]+(?:/[\w.\-]+)+(?::\d+(?:-\d+)?)?$")
-
-_SECRET_PATTERNS = tuple(
-    re.compile(p, re.IGNORECASE)
-    for p in (
-        r"[a-z][a-z0-9+.\-]*://[^\s:@/]+:[^\s@/]+@",                          # 带账号密码的连接串
-        r"(?:password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key)\s*[:=]\s*['\"]?[^\s'\"]{4,}",
-        r"AKIA[0-9A-Z]{16}",                                                   # AWS access key
-        r"sk-[A-Za-z0-9]{20,}",                                                # OpenAI 风格密钥
-        r"-----BEGIN [A-Z ]*PRIVATE KEY-----",
-    )
-)
 
 
 class CodeAnswerError(ValueError):
@@ -220,10 +209,6 @@ def read_guard_hooks(repo_path: str) -> dict[str, list[Any]]:
 
 # ---------- 输出校验 ----------
 
-def _looks_like_secret(text: str) -> bool:
-    return any(p.search(text) for p in _SECRET_PATTERNS)
-
-
 def _validate_sources(sources: Any, allowed_projects: tuple[str, ...]) -> tuple[str, ...]:
     if not isinstance(sources, (list, tuple)) or not sources:
         raise CodeAnswerError("答案没有给出代码来源，不能当作结论")
@@ -252,7 +237,7 @@ def _clean_clarify(raw: Any) -> tuple[str, ...]:
     kept = [
         text
         for text in (str(item).strip() for item in raw if isinstance(item, str))
-        if text and len(text) <= _MAX_CLARIFY_CHARS and not _looks_like_secret(text)
+        if text and len(text) <= _MAX_CLARIFY_CHARS and not looks_like_secret(text)
     ]
     return tuple(kept[:_MAX_CLARIFY_QUESTIONS])
 
@@ -279,14 +264,14 @@ def parse_code_answer(
         raise CodeAnswerError("agent 声称查到了，但没有给出答案")
     if len(answer) > _MAX_ANSWER_CHARS:
         raise CodeAnswerError(f"答案过长（{len(answer)} 字符，上限 {_MAX_ANSWER_CHARS}）")
-    if _looks_like_secret(answer):
+    if looks_like_secret(answer):
         raise CodeAnswerError("答案疑似包含敏感信息（账号/密钥/连接串），已拦截")
 
     sources = _validate_sources(payload.get("sources"), allowed_projects)
     draft = payload.get("draft") if isinstance(payload.get("draft"), dict) else {}
     blocks = str(draft.get("blocks") or "").strip()
     if blocks:
-        if _looks_like_secret(blocks):
+        if looks_like_secret(blocks):
             raise CodeAnswerError("知识块疑似包含敏感信息（账号/密钥/连接串），已拦截")
         try:
             _validate_blocks(blocks)
