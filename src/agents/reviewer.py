@@ -391,6 +391,11 @@ class CodeReviewAgent:
         options = RuntimeOptions(
             allowed_tools=list(YUNXIAO_MR_AGENT.tools),
             enforce_mr_review=True,
+            review_target={
+                "organizationId": organization_id,
+                "repositoryId": _normalize_yunxiao_repository_id(normalized_repository_id),
+                "localId": resolved_local_id,
+            },
             allowed_agents=self._dimension_agent_names(dimensions)
             or ["security-reviewer", "quality-reviewer", "performance-reviewer"],
             # MR 审查的要求全部在 yunxiao_mr.yaml 里，不再追加通用审查指令

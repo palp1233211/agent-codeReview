@@ -45,6 +45,7 @@ class RuntimeOptions:
     progress_prefix: str = "agent"
     disallowed_tools: list[str] = field(default_factory=list)
     enforce_mr_review: bool = False
+    review_target: dict[str, str] = field(default_factory=dict)
     # 上下文保护，默认关闭（None）。整段对话每轮都会整体重发，读大量代码的 agent 会撑爆模型窗口。
     # max_tool_output_chars：单个工具输出超过就截断；
     # max_context_chars：累计输入超过就不再提供工具，让模型基于已读内容直接收尾。
@@ -630,7 +631,7 @@ class OpenAIAgentRuntime:
         changed_files: set[str] | None = None
         read_file_paths: set[tuple[str, str]] = set()
 
-        review_guard = ReviewGuard() if options.enforce_mr_review else None
+        review_guard = ReviewGuard(options.review_target) if options.enforce_mr_review else None
         published_comment: str | None = None
 
         wrapping_up = False
@@ -765,7 +766,7 @@ class OpenAIAgentRuntime:
                 if review_guard and (error := review_guard.validate(final_text)):
                     return [{"type": "result", "subtype": "review_scope_error", "is_error": True,
                              "content": '审查报告未通过变更范围校验，未输出该报告。' + error}]
-                if review_guard and review_guard.unseen_files:
+                if review_guard and review_guard.annotate(final_text) != final_text:
                     final_text = review_guard.annotate(final_text)
                     messages.append({"type": "assistant", "content": [final_text]})
                 if unresolved_tool_errors:
@@ -877,7 +878,7 @@ class OpenAIAgentRuntime:
         mcp_result_limit = _mcp_result_limit()
         changed_files: set[str] | None = None
         read_file_paths: set[tuple[str, str]] = set()
-        review_guard = ReviewGuard() if options.enforce_mr_review else None
+        review_guard = ReviewGuard(options.review_target) if options.enforce_mr_review else None
         published_comment: str | None = None
         for _ in range(options.max_turns):
             response = await asyncio.to_thread(
@@ -897,7 +898,7 @@ class OpenAIAgentRuntime:
                     return [{"type": "result", "subtype": "review_scope_error", "is_error": True,
                              "content": '审查报告未通过变更范围校验，未输出该报告。' + error}]
                 _progress(options, "OpenAI Chat Completions 完成，未等待更多工具结果")
-                if review_guard and review_guard.unseen_files:
+                if review_guard and review_guard.annotate(content) != content:
                     content = review_guard.annotate(content)
                     messages.append({"type": "assistant", "content": [content]})
                 if unresolved_tool_errors:
