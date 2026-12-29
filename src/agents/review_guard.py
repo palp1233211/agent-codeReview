@@ -1,6 +1,28 @@
 """Fail closed when an MR report cites code outside its actual patch."""
 import json
+import os
 import re
+
+TRUNCATION_MARK = '⚠️ 审查不完整：本次 diff 超出长度限制'
+
+
+def _result_text(result):
+    return '\n'.join(b['text'] for b in result['content'] if b.get('type') == 'text')
+
+
+def _files_cut_off(full, visible):
+    """返回 diff 没有完整出现在模型可见内容里的文件。"""
+    seen = len(os.path.commonprefix([full, visible]))
+    decoder = json.JSONDecoder()
+    position = full.index('[', full.index('"diffs"')) + 1
+    files = []
+    while True:
+        position = re.compile(r'[\s,]*').match(full, position).end()
+        if full[position] == ']':
+            return files
+        item, position = decoder.raw_decode(full, position)
+        if position > seen:
+            files.append(item.get('newPath') or item['oldPath'])
 
 
 class ReviewGuard:
@@ -8,6 +30,25 @@ class ReviewGuard:
         self.lines = None
         self.commented = False
         self.valid_comment = None
+        self.unseen_files = []
+        self._compared = False
+
+    def note_truncation(self, full_result, visible_result):
+        if self.lines is None:
+            return
+        cut = []
+        if visible_result.get('truncated'):
+            cut = _files_cut_off(_result_text(full_result), _result_text(visible_result))
+        # 多次 compare 时，只要有一次完整看到就不算漏审
+        self.unseen_files = [f for f in cut if f in self.unseen_files] if self._compared else cut
+        self._compared = True
+
+    def annotate(self, report):
+        if not self.unseen_files:
+            return report
+        files = '、'.join(f'`{path}`' for path in self.unseen_files)
+        return (f'{report}\n\n> {TRUNCATION_MARK}，以下文件未完整审查，'
+                f'上述结论和合并建议不覆盖它们，请人工复查：{files}')
 
     def capture(self, result):
         self.lines = None
@@ -78,5 +119,6 @@ class ReviewGuard:
                     '校验通过后，只允许向 Yunxiao 实际发布一次。'
                 )
             self.commented = True
-            self.valid_comment = str(args.get('content') or '')
+            args['content'] = self.annotate(str(args.get('content') or ''))
+            self.valid_comment = args['content']
         return None

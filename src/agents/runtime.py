@@ -12,6 +12,7 @@ from dataclasses import dataclass, field
 from fnmatch import fnmatchcase
 from pathlib import Path
 from typing import Any
+from urllib.parse import unquote
 
 from .mcp_client import HttpMcpClient, McpTool, SseMcpClient, create_http_mcp_clients
 from .py_grep import python_grep
@@ -281,28 +282,34 @@ def _attach_compare_scope(result: Any) -> Any:
     return enriched
 
 
+def _file_read_key(args: dict[str, Any]) -> tuple[str, str]:
+    """同一文件的不同提交算两次读取；路径可能是 URL 编码的。"""
+    return unquote(str(args.get("filePath") or "").strip()), str(args.get("ref") or "")
+
+
 def _mcp_scope_restriction(
     tool_name: str,
     args: dict[str, Any],
     *,
     changed_files: set[str] | None,
-    read_file_paths: set[str],
+    read_file_paths: set[tuple[str, str]],
     context_chars: int,
     context_limit: int,
 ) -> str | None:
     """Keep file reads inside the MR scope before making a remote request."""
     if not tool_name.endswith("__get_file_blobs"):
         return None
-    file_path = str(args.get("filePath") or "").strip()
+    read_key = _file_read_key(args)
+    file_path = read_key[0]
     if changed_files is None:
         return "尚未获得 MR diff，禁止读取完整文件；请先调用 compare。"
     if file_path not in changed_files:
         return f"文件 {file_path} 不在本次 MR diff 的变更文件集合中，禁止读取。"
-    if file_path in read_file_paths:
+    if read_key in read_file_paths:
         return f"文件 {file_path} 已读取过，禁止重复读取。"
     if context_chars >= context_limit:
         return "MCP 内容预算已用尽，禁止读取更多完整文件；请仅基于已有 MR diff 审查。"
-    read_file_paths.add(file_path)
+    read_file_paths.add(read_key)
     return None
 
 
@@ -621,7 +628,7 @@ class OpenAIAgentRuntime:
         mcp_context_limit = _mcp_context_limit()
         mcp_result_limit = _mcp_result_limit()
         changed_files: set[str] | None = None
-        read_file_paths: set[str] = set()
+        read_file_paths: set[tuple[str, str]] = set()
 
         review_guard = ReviewGuard() if options.enforce_mr_review else None
         published_comment: str | None = None
@@ -707,6 +714,7 @@ class OpenAIAgentRuntime:
                         scope = _extract_compare_scope(result)
                         if scope:
                             changed_files = set(scope["files"])
+                    full_result = result
                     result = _compact_mcp_result(
                         tool_name,
                         result,
@@ -715,10 +723,14 @@ class OpenAIAgentRuntime:
                             mcp_context_limit - mcp_context_chars,
                         ),
                     ) if tool_name.startswith("mcp__") else result
+                    if review_guard and tool_name.endswith("__compare"):
+                        review_guard.note_truncation(full_result, result)
                     if tool_name.startswith("mcp__"):
                         mcp_context_chars += _serialized_chars(result)
                     operation_key = _tool_operation_key(tool_name, args)
                     tool_error = _tool_error_message(result)
+                    if tool_error and not scope_restriction and tool_name.endswith("__get_file_blobs"):
+                        read_file_paths.discard(_file_read_key(args))  # 读失败允许重试
                     if tool_error:
                         unresolved_tool_errors[operation_key] = tool_error
                     else:
@@ -753,6 +765,9 @@ class OpenAIAgentRuntime:
                 if review_guard and (error := review_guard.validate(final_text)):
                     return [{"type": "result", "subtype": "review_scope_error", "is_error": True,
                              "content": '审查报告未通过变更范围校验，未输出该报告。' + error}]
+                if review_guard and review_guard.unseen_files:
+                    final_text = review_guard.annotate(final_text)
+                    messages.append({"type": "assistant", "content": [final_text]})
                 if unresolved_tool_errors:
                     messages.append(
                         {
@@ -861,7 +876,7 @@ class OpenAIAgentRuntime:
         mcp_context_limit = _mcp_context_limit()
         mcp_result_limit = _mcp_result_limit()
         changed_files: set[str] | None = None
-        read_file_paths: set[str] = set()
+        read_file_paths: set[tuple[str, str]] = set()
         review_guard = ReviewGuard() if options.enforce_mr_review else None
         published_comment: str | None = None
         for _ in range(options.max_turns):
@@ -882,6 +897,9 @@ class OpenAIAgentRuntime:
                     return [{"type": "result", "subtype": "review_scope_error", "is_error": True,
                              "content": '审查报告未通过变更范围校验，未输出该报告。' + error}]
                 _progress(options, "OpenAI Chat Completions 完成，未等待更多工具结果")
+                if review_guard and review_guard.unseen_files:
+                    content = review_guard.annotate(content)
+                    messages.append({"type": "assistant", "content": [content]})
                 if unresolved_tool_errors:
                     messages.append(
                         {
@@ -948,6 +966,7 @@ class OpenAIAgentRuntime:
                     scope = _extract_compare_scope(result)
                     if scope:
                         changed_files = set(scope["files"])
+                full_result = result
                 result = _compact_mcp_result(
                     tool_name,
                     result,
@@ -956,10 +975,14 @@ class OpenAIAgentRuntime:
                         mcp_context_limit - mcp_context_chars,
                     ),
                 ) if tool_name.startswith("mcp__") else result
+                if review_guard and tool_name.endswith("__compare"):
+                    review_guard.note_truncation(full_result, result)
                 if tool_name.startswith("mcp__"):
                     mcp_context_chars += _serialized_chars(result)
                 operation_key = _tool_operation_key(tool_name, args)
                 tool_error = _tool_error_message(result)
+                if tool_error and not scope_restriction and tool_name.endswith("__get_file_blobs"):
+                    read_file_paths.discard(_file_read_key(args))  # 读失败允许重试
                 if tool_error:
                     unresolved_tool_errors[operation_key] = tool_error
                 else:

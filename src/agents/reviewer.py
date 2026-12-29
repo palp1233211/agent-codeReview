@@ -393,7 +393,8 @@ class CodeReviewAgent:
             enforce_mr_review=True,
             allowed_agents=self._dimension_agent_names(dimensions)
             or ["security-reviewer", "quality-reviewer", "performance-reviewer"],
-            hooks=self.hooks,
+            # MR 审查的要求全部在 yunxiao_mr.yaml 里，不再追加通用审查指令
+            hooks={event: hooks for event, hooks in self.hooks.items() if event != "UserPromptSubmit"},
             remote_mcp_servers=[mcp_config] if mcp_config else [],
             claude_mcp_servers={"yunxiao": _get_yunxiao_claude_mcp_config()},
             verbose=True,

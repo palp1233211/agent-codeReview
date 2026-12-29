@@ -167,8 +167,6 @@ async def user_prompt_enricher(
     context: Any,
 ) -> dict[str, Any]:
     """UserPromptSubmit Hook - 添加上下文信息"""
-    prompt = input_data.get("prompt", "")
-
     # 添加时间戳和审查维度提示
     timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
@@ -182,9 +180,7 @@ async def user_prompt_enricher(
 对每个问题提供:
 - 严重程度 (Critical/High/Medium/Low)
 - 具体位置 (文件路径和行号)
-- 问题描述和修复建议
-
-原始请求: {prompt}"""
+- 问题描述和修复建议"""
 
     return {
         "hookSpecificOutput": {
