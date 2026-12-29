@@ -3,7 +3,7 @@ import json
 import os
 import re
 
-TRUNCATION_MARK = '⚠️ 审查不完整：本次 diff 超出长度限制'
+INCOMPLETE_MARK = '⚠️ 审查不完整：'
 
 
 def _result_text(result):
@@ -37,7 +37,8 @@ def _files_cut_off(full, visible):
 class ReviewGuard:
     def __init__(self, target=None):
         self.target = target or {}
-        self.no_diff_files = []
+        self.binary_files = []
+        self.missing_diff_files = []
         self.lines = None
         self.commented = False
         self.valid_comment = None
@@ -59,10 +60,13 @@ class ReviewGuard:
             return '、'.join(f'`{path}`' for path in paths)
 
         if self.unseen_files:
-            report += (f'\n\n> {TRUNCATION_MARK}，以下文件未完整审查，'
+            report += (f'\n\n> {INCOMPLETE_MARK}本次 diff 超出长度限制，以下文件未完整审查，'
                        f'上述结论和合并建议不覆盖它们，请人工复查：{names(self.unseen_files)}')
-        if self.no_diff_files:
-            report += f'\n\n> 以下文件没有 diff 内容，未审查：{names(self.no_diff_files)}'
+        if self.missing_diff_files:
+            report += (f'\n\n> {INCOMPLETE_MARK}以下文件云效没有返回 diff 内容，'
+                       f'请人工复查：{names(self.missing_diff_files)}')
+        if self.binary_files:
+            report += f'\n\n> 以下二进制文件未审查：{names(self.binary_files)}'
         return report
 
     def capture(self, result):
@@ -94,10 +98,12 @@ class ReviewGuard:
                             old += 1
                             new += 1
             self.lines = lines
-            self.no_diff_files = [
-                item.get('newPath') or item['oldPath']
-                for item in diffs if not item.get('diff') and not item.get('renamedFile')
-            ]
+            self.binary_files, self.missing_diff_files = [], []
+            for item in diffs:
+                if item.get('binary'):
+                    self.binary_files.append(item.get('newPath') or item['oldPath'])
+                elif not item.get('diff') and not item.get('renamedFile'):
+                    self.missing_diff_files.append(item.get('newPath') or item['oldPath'])
         except (KeyError, TypeError, ValueError):
             return
 

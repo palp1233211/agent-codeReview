@@ -10,7 +10,7 @@ import re
 from .reviewer import CodeReviewAgent
 from .reviewer import _get_yunxiao_mcp_config
 from .mcp_client import create_http_mcp_clients
-from .review_guard import TRUNCATION_MARK
+from .review_guard import INCOMPLETE_MARK
 
 logger = logging.getLogger(__name__)
 
@@ -78,8 +78,8 @@ def _merge_suggestion(summary: str) -> str:
                 return "❌ 不允许合并"
             if counts["medium"] > 0:
                 return "⚠️ 需要人工复查"
-            if TRUNCATION_MARK in summary:
-                return "⚠️ 需要人工复查（diff 超长，部分文件未审查）"
+            if INCOMPLETE_MARK in summary:
+                return "⚠️ 需要人工复查（部分文件未审查）"
             return "✅ 建议合并"
     return "⚠️ 结论解析失败，请看 MR 评论"
 
