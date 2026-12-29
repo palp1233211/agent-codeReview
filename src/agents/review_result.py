@@ -60,7 +60,8 @@ def fetch_mr_metadata(
 
 def _merge_suggestion(summary: str) -> str:
     """Derive the Feishu merge suggestion from the review severity counts."""
-    counts_line = re.search(r"问题统计[：:]\s*([^\n]+)", summary, flags=re.IGNORECASE)
+    plain = re.sub(r"[*`]", "", summary)  # 模型常给标题或数字加粗
+    counts_line = re.search(r"问题统计[：:]\s*([^\n]+)", plain, flags=re.IGNORECASE)
     if counts_line:
         counts = {
             severity.lower(): int(match.group(1))
@@ -77,7 +78,7 @@ def _merge_suggestion(summary: str) -> str:
             if counts["medium"] > 0:
                 return "⚠️ 需要人工复查"
             return "✅ 建议合并"
-    return "⚠️ 需要人工复查"
+    return "⚠️ 结论解析失败，请看 MR 评论"
 
 
 def _notification_fields(result: dict[str, Any], mr_url: str) -> dict[str, str]:
@@ -240,4 +241,13 @@ async def execute_review_task(*, task_id: int, repository_id: str, local_id: str
             store.update_result(task_id, status="failed", error_message=str(exc))
         except Exception:
             logger.exception("Review 失败状态回写失败: task_id=%s", task_id)
+        try:
+            # 不带异常内容，避免内部细节进群；详情看任务记录和日志。
+            lark_client.send_text_message(
+                chat_id,
+                f"❌ 代码审查任务失败（任务 {task_id}）\n{mr_url}\n"
+                "请先看 MR 上是否已有审查评论，没有再重新发起。",
+            )
+        except Exception:
+            logger.exception("Review 失败提示发送失败: task_id=%s", task_id)
         raise

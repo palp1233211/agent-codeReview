@@ -383,7 +383,7 @@ class CodeReviewAgent:
 
 要求: {comment_instruction}
 
-完成后请用中文输出审查摘要。"""
+完成后请用中文按【唯一评论格式】输出完整审查报告。"""
 
         provider = (os.getenv("AGENT_PROVIDER") or os.getenv("AGENT_SDK") or "claude").lower()
         validate_openai_runtime_config(provider, require_yunxiao_mcp=True)

@@ -392,6 +392,31 @@ def _guard_rejected_result(error: str) -> dict[str, Any]:
     }
 
 
+def _comment_publish_succeeded(
+    tool_name: str,
+    result: Any,
+    *,
+    guard_error: str | None,
+    scope_restriction: str | None,
+) -> bool:
+    """云效是否真的收下了这条审查评论。"""
+    return (
+        tool_name == "mcp__yunxiao__create_change_request_comment"
+        and not guard_error
+        and not scope_restriction
+        and not _tool_error_message(result)
+    )
+
+
+def _published_review_messages(messages: list[dict[str, Any]], comment: str) -> list[dict[str, Any]]:
+    """评论发布后直接以它收尾：飞书结论与 MR 评论同源，之前的读取失败也不再影响结果。"""
+    return [
+        *messages,
+        {"type": "assistant", "content": [comment]},
+        {"type": "result", "subtype": "success", "content": comment},
+    ]
+
+
 def _tool_error_message(result: Any) -> str | None:
     if not isinstance(result, dict):
         return None
@@ -599,6 +624,7 @@ class OpenAIAgentRuntime:
         read_file_paths: set[str] = set()
 
         review_guard = ReviewGuard() if options.enforce_mr_review else None
+        published_comment: str | None = None
 
         wrapping_up = False
         for _ in range(options.max_turns):
@@ -697,6 +723,11 @@ class OpenAIAgentRuntime:
                         unresolved_tool_errors[operation_key] = tool_error
                     else:
                         unresolved_tool_errors.pop(operation_key, None)
+                    if review_guard and _comment_publish_succeeded(
+                        tool_name, result,
+                        guard_error=guard_error, scope_restriction=scope_restriction,
+                    ):
+                        published_comment = review_guard.valid_comment
                     tool_outputs.append(
                         {
                             "type": "function_call_output",
@@ -713,13 +744,13 @@ class OpenAIAgentRuntime:
                     _progress(options, f"MCP 事件: type={item_type} tool={tool_name} error={error}")
                     messages.append({"type": item_type, "tool": tool_name, "error": error})
 
+            if published_comment:
+                return _published_review_messages(messages, published_comment)
+
             if not tool_outputs:
                 _progress(options, "OpenAI Responses 完成，未等待更多工具结果")
                 final_text = _response_text(response)
                 if review_guard and (error := review_guard.validate(final_text)):
-                    if review_guard.valid_comment:
-                        messages.append({"type": "assistant", "content": [review_guard.valid_comment]})
-                        return [{"type": "result", "subtype": "success", "content": review_guard.valid_comment}]
                     return [{"type": "result", "subtype": "review_scope_error", "is_error": True,
                              "content": '审查报告未通过变更范围校验，未输出该报告。' + error}]
                 if unresolved_tool_errors:
@@ -832,6 +863,7 @@ class OpenAIAgentRuntime:
         changed_files: set[str] | None = None
         read_file_paths: set[str] = set()
         review_guard = ReviewGuard() if options.enforce_mr_review else None
+        published_comment: str | None = None
         for _ in range(options.max_turns):
             response = await asyncio.to_thread(
                 self.client.chat.completions.create,
@@ -847,9 +879,6 @@ class OpenAIAgentRuntime:
             tool_calls = choice.tool_calls or []
             if not tool_calls:
                 if review_guard and (error := review_guard.validate(content)):
-                    if review_guard.valid_comment:
-                        messages.append({"type": "assistant", "content": [review_guard.valid_comment]})
-                        return [{"type": "result", "subtype": "success", "content": review_guard.valid_comment}]
                     return [{"type": "result", "subtype": "review_scope_error", "is_error": True,
                              "content": '审查报告未通过变更范围校验，未输出该报告。' + error}]
                 _progress(options, "OpenAI Chat Completions 完成，未等待更多工具结果")
@@ -935,6 +964,11 @@ class OpenAIAgentRuntime:
                     unresolved_tool_errors[operation_key] = tool_error
                 else:
                     unresolved_tool_errors.pop(operation_key, None)
+                if review_guard and _comment_publish_succeeded(
+                    tool_name, result,
+                    guard_error=guard_error, scope_restriction=scope_restriction,
+                ):
+                    published_comment = review_guard.valid_comment
                 chat_messages.append(
                     {
                         "role": "tool",
@@ -942,6 +976,9 @@ class OpenAIAgentRuntime:
                         "content": json.dumps(result, ensure_ascii=False),
                     }
                 )
+
+            if published_comment:
+                return _published_review_messages(messages, published_comment)
 
         messages.append(
             {"type": "result", "subtype": "max_turns", "is_error": True, "content": None}
